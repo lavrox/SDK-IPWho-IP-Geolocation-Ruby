@@ -20,7 +20,7 @@ gem install ipwho
 ```
 
 ```ruby
-gem "ipwho"
+gem "ipwho", "~> 2.0"
 ```
 
 Requires Ruby >= 2.5. It uses only the standard library, so there are no other gems to install. Client class: `IpwhoApi::Client`.
@@ -43,6 +43,7 @@ Successful JSON:
 IpwhoApi::IpGeoResponse
 ├── success
 ├── message
+├── error (when supplied)
 └── data  (GeoData, or BulkData on bulk)
     ├── ip
     ├── geoLocation
@@ -94,7 +95,7 @@ puts conn.connectionType # Corporate
 puts data.security.isVpn, data.security.isTor, data.security.isThreat
 
 if data.userAgent
-  puts data.userAgent.browser.name, data.userAgent.os.name
+  puts data.userAgent.browser&.name, data.userAgent.os&.name
 end
 
 me = client.me
@@ -103,9 +104,9 @@ puts me.data.ip
 bulk = client.bulk(["8.8.8.8", "1.1.1.1"])
 bulk.data.responseArray.each do |row|
   if row.success
-    puts "#{row.data.ip} #{row.data.geoLocation.country}"
+    puts "#{row.data.ip} #{row.data.geoLocation&.country}"
   else
-    puts "#{row.data.ip} #{row.message}"
+    puts "#{row.data.ip} #{row.error} #{row.message}"
   end
 end
 ```
@@ -140,21 +141,23 @@ end
 
 ### `IpwhoApi::Client.new(api_key, options = {})`
 
-The key is required. It is sent as `Authorization: Bearer`. `options[:base_url]` default `https://api.ipwho.org`. `options[:timeout]` default `30`.
+The client sends the required key as `Authorization: Bearer <key>`. `options[:base_url]` defaults to `https://api.ipwho.org`. A custom gateway can supply a path prefix and routing query parameters. Use HTTPS for remote gateways. `options[:timeout]` sets open and read timeouts in seconds and defaults to `30`.
 
 ### `lookup(ip, options = {})`
 
-`options[:format]` json|xml|csv. `options[:fields]` comma-separated filter.
+`options[:format]` accepts `"json"`, `"xml"`, or `"csv"`. `options[:fields]` accepts a comma-separated filter. With XML or CSV, the response body is available as text in `response.data.ip`.
 
 ### `me(options = {})`
 
+Looks up the caller's address and accepts the same options as `lookup`.
+
 ### `bulk(ips)`
 
-Per-IP rows on `data.responseArray`, one `IpGeoResponse` per address. Check each row's `success`. A failed row has a `message`, and its `data` holds only the `ip`.
+Per-IP rows are available at `data.responseArray` in the order returned by the server, including repeated IPs. Check each row's `success`. A failed row carries its IP in `row.data.ip`. Read `row.message` and `row.error` when the server supplies them.
 
 ### Errors
 
-`IpwhoApi::InvalidIPError` (404), `RateLimitError` (429), `APIResponseError`.
+`IpwhoApi::InvalidIPError` (404), `RateLimitError` (429), and `APIResponseError` (other HTTP errors, request failures, malformed JSON responses, and unsuccessful JSON envelopes). Read `exception.error` for the server's error code when available.
 
 ## Type Definitions
 
@@ -169,13 +172,14 @@ Structs (keyword init):
 - **UserAgent**: `browser`, `engine`, `os`, `device`, `cpu`
 - **GeoData**: `ip` plus the objects above
 - **IpGeoResponse**: `success`, `data`, `message`
+- **BulkData**: `responseArray`
 
 Wire keys such as `postal_Code` and `flag_Icon` are mapped onto these members.
 
 ## Troubleshooting
 
 - Empty key → `APIResponseError`. Key: [ipwho.org](https://www.ipwho.org).
-- HTTP 403: SDK sends `ipwho-ruby-sdk/1.0.0`.
+- HTTP 403: SDK sends `ipwho-ruby-sdk/2.0.0`.
 - HTTP 429 / 404: `RateLimitError` / `InvalidIPError`.
 - Nil nested structs on some IPs.
 
@@ -192,12 +196,13 @@ These tests need no API key: they run against a local stand-in server. For a liv
 IPWHO_API_KEY=your_key ruby test_ipwho.rb
 ```
 
-## Changelog
+## Upgrading from 1.x
 
-### v1.0.0
+- Update custom gateways to accept or forward the Bearer header. Remove query-string keys from gateway URLs. If a gateway relied on 1.x dropping a path prefix, use the gateway's root URL.
+- Continue iterating over `bulk.data.responseArray`. The container is now `IpwhoApi::BulkData`. Code that requires an `OpenStruct` can adapt the array in the application. Dynamic gateway fields on the old container are unavailable.
+- Add Faraday to your application's Gemfile if your code uses it. The SDK uses `Net::HTTP` and Ruby's proxy environment handling.
 
-- `lookup`, `me`, `bulk` matching [api.ipwho.org](https://api.ipwho.org)
-- Full typed Struct models
+See [CHANGELOG.md](CHANGELOG.md) for the release history.
 
 ## License
 

@@ -2,7 +2,7 @@
 
 Gem::Specification.new do |spec|
   spec.name          = "ipwho"
-  spec.version       = "1.0.0"
+  spec.version       = "2.0.0"
   spec.authors       = ["IPWho SDK Contributors"]
   spec.email         = ["info@ipwho.org"]
 

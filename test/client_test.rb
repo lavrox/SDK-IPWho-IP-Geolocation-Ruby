@@ -93,6 +93,60 @@ class ClientTest < Minitest::Test
     refute rows[3].success
     assert_equal "9.9.9.9", rows[3].data.ip
     assert_match(/quota/, rows[3].message)
+    assert_equal "rate_limit_exceeded", rows[3].error
+  end
+
+  def test_bulk_preserves_mixed_legacy_rows_order_and_duplicates
+    reply(200, JSON.generate(
+      "success" => true,
+      "responseArray" => [
+        { "success" => true, "data" => { "ip" => "2001:db8::1", "geoLocation" => { "country" => "First" } } },
+        { "success" => false, "data" => { "ip" => "192.0.2.1" }, "error" => "invalid_ip", "message" => KEY },
+        { "success" => true, "ip" => "2001:db8::1", "geoLocation" => { "country" => "Last" } }
+      ]
+    ))
+    rows = @client.bulk(["2001:db8::1", "192.0.2.1", "2001:db8::1"]).data.responseArray
+    assert_equal "/bulk/2001%3Adb8%3A%3A1%2C192.0.2.1%2C2001%3Adb8%3A%3A1", @requests[0][:target]
+    assert_equal ["2001:db8::1", "192.0.2.1", "2001:db8::1"], rows.map { |row| row.data.ip }
+    assert_equal ["First", nil, "Last"], rows.map { |row| row.data.geoLocation&.country }
+    assert_equal [true, false, true], rows.map(&:success)
+    assert_equal "invalid_ip", rows[1].error
+    assert_equal "[REDACTED]", rows[1].message
+    assert_equal [:success, :data, :message], rows[1].members
+  end
+
+  def test_gateway_keeps_the_path_and_routing_query_with_flat_responses
+    client = IpwhoApi::Client.new(KEY, base_url: "http://127.0.0.1:#{@server.addr[1]}/gateway/v1/?tenant=a&get=ip")
+    reply(200, '{"success":true,"ip":"2001:db8::1","geoLocation":null,"userAgent":{"os":null}}')
+    result = client.me(fields: "geoLocation,userAgent")
+    assert_equal "/gateway/v1/me?tenant=a&get=geoLocation%2CuserAgent", @requests[0][:target]
+    assert_equal "2001:db8::1", result.data.ip
+    assert_nil result.data.geoLocation
+    assert_nil result.data.userAgent.os
+    assert_equal "2001:db8::1", client.lookup("2001:db8::1").data.ip
+    assert_equal "/gateway/v1/ip/2001%3Adb8%3A%3A1?tenant=a&get=ip", @requests[1][:target]
+  end
+
+  def test_invalid_gateway_urls_do_not_disclose_credentials
+    urls = ["http://#{KEY}@", "ftp://127.0.0.1", "http://127.0.0.1?apiKey=#{KEY}"]
+    urls.each do |url|
+      error = assert_raises(IpwhoApi::APIResponseError) { IpwhoApi::Client.new(KEY, base_url: url) }
+      refute_includes error.message, KEY
+      assert_nil error.cause
+    end
+  end
+
+  def test_authenticated_proxy_uses_decoded_credentials
+    saved = ENV.to_hash
+    ENV.delete("no_proxy")
+    ENV.delete("REQUEST_METHOD")
+    ENV["http_proxy"] = "http://review:pass%2Bword@127.0.0.1:#{@server.addr[1]}"
+    client = IpwhoApi::Client.new(KEY, base_url: "http://192.0.2.10", timeout: 2)
+    client.me
+    assert_equal "http://192.0.2.10/me", @requests[0][:target]
+    assert_equal "Basic cmV2aWV3OnBhc3Mrd29yZA==", @requests[0][:headers]["proxy-authorization"]
+  ensure
+    ENV.replace(saved)
   end
 
   def test_fields_and_format_are_the_only_query_parameters
@@ -104,14 +158,49 @@ class ClientTest < Minitest::Test
   end
 
   {
-    404 => ['{"success":false,"message":"Reserved range/Invalid IP address"}', IpwhoApi::InvalidIPError],
-    429 => ['{"error":"rate_limit_exceeded"}', IpwhoApi::RateLimitError],
-    401 => ['{"error":"invalid_api_key"}', IpwhoApi::APIResponseError]
-  }.each do |status, (body, expected)|
+    404 => ["invalid_ip", "Reserved range/Invalid IP address", IpwhoApi::InvalidIPError],
+    429 => ["rate_limit_exceeded", nil, IpwhoApi::RateLimitError],
+    401 => ["invalid_api_key", nil, IpwhoApi::APIResponseError]
+  }.each do |status, (code, message, expected)|
     define_method("test_http_#{status}_raises") do
-      reply(status, body)
+      reply(status, JSON.generate("error" => code, "message" => message && "#{message}: #{KEY}"))
       error = assert_raises(expected) { @client.lookup("8.8.8.8") }
-      refute_includes error.message, KEY
+      assert_equal code, error.error
+      expected_message = { 404 => "#{message}: [REDACTED]", 429 => code, 401 => "HTTP 401: #{code}" }.fetch(status)
+      assert_equal expected_message, error.message
+    end
+  end
+
+  def test_error_messages_redact_raw_and_url_encoded_keys
+    key = "sk.test+private"
+    client = IpwhoApi::Client.new(key, base_url: "http://127.0.0.1:#{@server.addr[1]}")
+    refute_includes client.inspect, key
+    reply(502, "Gateway echoed #{key} and sk.test%2Bprivate")
+    error = assert_raises(IpwhoApi::APIResponseError) { client.me }
+    assert_equal "HTTP 502: Gateway echoed [REDACTED] and [REDACTED]", error.message
+    assert_nil error.error
+
+    reply(200, JSON.generate("success" => false, "message" => "Token #{key}", "error" => "invalid_api_key"))
+    error = assert_raises(IpwhoApi::APIResponseError) { client.me }
+    assert_equal "Token [REDACTED]", error.message
+    assert_equal "invalid_api_key", error.error
+  end
+
+  def test_malformed_success_responses_raise_the_sdk_error
+    ["null", "[]", '"text"', '{"success":"true"}', '{"success":true,"data":[]}',
+     '{"success":true,"data":{"userAgent":{"os":"bad"}}}', "{#{KEY}", "\xFF"].each do |body|
+      reply(200, body)
+      error = assert_raises(IpwhoApi::APIResponseError) { @client.me }
+      assert_match(/(Invalid|Malformed) JSON response/, error.message)
+      assert_nil error.cause
+    end
+  end
+
+  def test_invalid_bulk_containers_and_rows_raise_the_sdk_error
+    ['{"ip":"8.8.8.8"}', '{"responseArray":null}', '{"responseArray":[null]}',
+     '{"responseArray":[{"success":true,"data":3}]}'].each do |data|
+      reply(200, "{\"success\":true,\"data\":#{data}}")
+      assert_raises(IpwhoApi::APIResponseError) { @client.bulk(["8.8.8.8"]) }
     end
   end
 
@@ -128,6 +217,7 @@ class ClientTest < Minitest::Test
     error = assert_raises(IpwhoApi::APIResponseError) { unreachable.lookup("8.8.8.8") }
     assert_match(/\ARequest failed:/, error.message)
     refute_includes error.message, KEY
+    assert_nil error.cause
   end
 
   def test_faraday_is_not_loaded
