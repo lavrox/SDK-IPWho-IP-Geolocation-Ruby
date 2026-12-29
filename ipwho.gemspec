@@ -7,7 +7,7 @@ Gem::Specification.new do |spec|
   spec.email         = ["info@ipwho.org"]
 
   spec.summary       = "Official Ruby SDK for the IPWho IP geolocation API (lookup, me, bulk)."
-  spec.description   = "Geoip lookup, IP location, ASN/ISP, timezone, currency, flag, and VPN/proxy detection for IPv4 and IPv6 via api.ipwho.org."
+  spec.description   = "Official Ruby SDK for the IPWho API: IP geolocation with ASN, timezone and currency data, plus bulk lookup."
   spec.homepage      = "https://www.ipwho.org"
   spec.license       = "MIT"
   spec.required_ruby_version = ">= 2.5.0"
